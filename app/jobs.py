@@ -18,7 +18,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from . import audio, config, diarize, formats, summarize, transcribe
+from . import audio, config, diarize, formats, quality, summarize, transcribe
 
 # Pipeline stages, in order, with the share of the progress bar each one owns.
 STAGE_WEIGHTS = {"prepare": 0.03, "transcribe": 0.62, "diarize": 0.30, "summarize": 0.05}
@@ -48,8 +48,15 @@ class Job:
     def public(self, include_segments: bool = True) -> dict:
         data = asdict(self)
         data.pop("source_path", None)
-        if not include_segments:
-            data.pop("segments", None)
+        data.pop("segments", None)
+        if include_segments:
+            # Raw confidence numbers stay on disk; the client gets verdicts.
+            # A running job's last line has no "next line" yet, so silence
+            # after it proves nothing until the job has stopped.
+            data["segments"] = quality.annotate(
+                self.segments, finished=self.status != "running")
+            data["flagged"] = sum(1 for s in data["segments"] if s.get("flag"))
+            data["audio"] = quality.audio_grade(self.segments)
         return data
 
 
@@ -69,6 +76,12 @@ class JobStore:
         return config.JOB_DIR / f"{job_id}.json"
 
     def _persist(self, job: Job) -> None:
+        if job.id not in self._jobs:
+            # Deleted out from under an in-flight worker, which holds its own
+            # reference to this Job independent of the dict — without this
+            # check, its next per-chunk save would resurrect the file we just
+            # removed, right after the user asked to delete it.
+            return
         tmp = self._path(job.id).with_suffix(".json.tmp")
         tmp.write_text(json.dumps(asdict(job), ensure_ascii=False), encoding="utf-8")
         tmp.replace(self._path(job.id))  # atomic: a crash mid-write can't corrupt a job
@@ -138,9 +151,22 @@ class JobStore:
     def get(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id)
 
-    def list(self) -> list[dict]:
+    def list(self, query: str = "") -> list[dict]:
         jobs = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
+        q = query.strip().casefold()
+        if q:
+            # Segments never leave the server for the list view (only the
+            # active job's), so matching transcript text has to happen here.
+            jobs = [j for j in jobs if self._matches(j, q)]
         return [j.public(include_segments=False) for j in jobs]
+
+    @staticmethod
+    def _matches(job: Job, q: str) -> bool:
+        if q in job.filename.casefold():
+            return True
+        if q in str(job.meta.get("title") or "").casefold():
+            return True
+        return any(q in (seg.get("text") or "").casefold() for seg in job.segments)
 
     def pause(self, job_id: str) -> bool:
         job = self._jobs.get(job_id)
@@ -190,11 +216,72 @@ class JobStore:
         self._queue.put(job.id)
         return True
 
+    def edit_turn(self, job_id: str, turn_index: int, text: str) -> bool:
+        """Correct a turn's merged text, folding its underlying segments into one.
+
+        Only safe once the worker is done touching job.segments — a running
+        job is still appending to it. Turn indices are recomputed fresh from
+        the current segments on every call, and stay stable across edits:
+        folding one turn's segments into one doesn't move any other turn's
+        start/end, so re-grouping produces the same turns in the same order.
+        """
+        job = self._jobs.get(job_id)
+        if not job or job.status not in ("done", "error", "canceled"):
+            return False
+        text = text.strip()
+        if not text or not job.segments:
+            return False
+        turns = formats.group_by_turns(job.segments)
+        if turn_index < 0 or turn_index >= len(turns):
+            return False
+        turn = turns[turn_index]
+        new_segment = {
+            "start": turn["start"], "end": turn["end"],
+            "text": text, "speaker": turn["speaker"],
+            # Someone has read and corrected this; it is no longer in doubt.
+            "ok": True,
+        }
+        job.segments[turn["seg_start"]:turn["seg_end"] + 1] = [new_segment]
+        self._persist(job)
+        self._emit(job.id, {"type": "state", "job": job.public(include_segments=False)})
+        return True
+
+    def confirm_turn(self, job_id: str, turn_index: int) -> bool:
+        """Mark a turn as read-and-correct, clearing any flags on it."""
+        job = self._jobs.get(job_id)
+        if not job or job.status not in ("done", "error", "canceled"):
+            return False
+        turns = formats.group_by_turns(job.segments)
+        if turn_index < 0 or turn_index >= len(turns):
+            return False
+        turn = turns[turn_index]
+        for seg in job.segments[turn["seg_start"]:turn["seg_end"] + 1]:
+            seg["ok"] = True
+        self._persist(job)
+        return True
+
+    def drop_turn(self, job_id: str, turn_index: int) -> bool:
+        """Remove a turn outright — for text Whisper invented over silence."""
+        job = self._jobs.get(job_id)
+        if not job or job.status not in ("done", "error", "canceled"):
+            return False
+        turns = formats.group_by_turns(job.segments)
+        if turn_index < 0 or turn_index >= len(turns):
+            return False
+        turn = turns[turn_index]
+        del job.segments[turn["seg_start"]:turn["seg_end"] + 1]
+        self._persist(job)
+        return True
+
     def delete(self, job_id: str) -> bool:
         with self._lock:
             job = self._jobs.pop(job_id, None)
         if not job:
             return False
+        # The worker thread may be mid-_process() on this exact job, holding
+        # its own reference independent of the dict — ask it to unwind
+        # promptly rather than keep transcribing a file we're about to erase.
+        job.control = "cancel"
         self._path(job_id).unlink(missing_ok=True)
         for path in (Path(job.source_path), config.UPLOAD_DIR / f"{job_id}.wav"):
             try:
@@ -420,7 +507,11 @@ class JobStore:
             self._check_control(job)
             self._update(job, stage="summarize", message="Summarizing…")
             try:
-                job.summary = summarize.summarize(job.segments, job.meta)
+                job.summary = summarize.summarize(
+                    job.segments, job.meta,
+                    on_progress=lambda done, total: self._stage_progress(
+                        job, "summarize", done / max(total, 1)),
+                )
             except summarize.SummaryUnavailable as exc:
                 job.meta["summary_error"] = str(exc)
             except Exception as exc:
@@ -444,7 +535,8 @@ class JobStore:
         if fmt == "txt":
             return formats.to_txt(job.segments), "text/plain; charset=utf-8", f"{stem}.txt"
         if fmt == "json":
-            payload = {"meta": job.meta, "segments": job.segments, "summary": job.summary}
+            payload = {"meta": job.meta, "segments": quality.annotate(job.segments),
+                       "summary": job.summary}
             return (json.dumps(payload, ensure_ascii=False, indent=2),
                     "application/json; charset=utf-8", f"{stem}.json")
         return (formats.to_markdown(job.segments, job.meta, job.summary),

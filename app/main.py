@@ -12,11 +12,11 @@ import sys
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, diarize, formats, summarize, transcribe
+from . import ask, config, diarize, formats, llm, summarize, transcribe
 from .jobs import store
 
 app = FastAPI(title="Skryba", docs_url=None, redoc_url=None)
@@ -47,6 +47,10 @@ async def capabilities() -> dict:
         "diarization": diarize.is_available(),
         "summarization": summarize.is_available(),
         "summary_provider": summarize.provider_label(),
+        # Asking questions needs a model on this machine; the paid APIs are
+        # only wired up for summaries.
+        "ask": llm.is_available(),
+        "local_model": llm.label(),
         "transcribe_backend": transcribe.BACKEND,
     }
 
@@ -101,8 +105,9 @@ async def create_job(
 
 
 @app.get("/api/jobs")
-async def list_jobs() -> list[dict]:
-    return store.list()
+async def list_jobs(q: str = "") -> list[dict]:
+    """`q` filters by filename or transcript text (case-insensitive substring)."""
+    return store.list(q)
 
 
 @app.get("/api/jobs/{job_id}")
@@ -157,21 +162,120 @@ async def delete_job(job_id: str) -> dict:
     return {"deleted": job_id}
 
 
+@app.patch("/api/jobs/{job_id}/turns/{turn_index}")
+async def edit_turn(job_id: str, turn_index: int, text: str = Body(..., embed=True)) -> dict:
+    """Correct a misheard turn. `turn_index` matches the reading-view grouping
+    (formats.group_by_turns), not the raw Whisper segment list."""
+    job = store.get(job_id)
+    if not job:
+        raise HTTPException(404, "No such job.")
+    if job.status not in ("done", "error", "canceled"):
+        raise HTTPException(400, "Only a finished transcript can be edited.")
+    if not text.strip():
+        raise HTTPException(400, "Text cannot be empty.")
+    if not store.edit_turn(job_id, turn_index, text):
+        raise HTTPException(400, "That turn no longer exists — the transcript may have changed.")
+    return store.get(job_id).public()
+
+
+@app.post("/api/jobs/{job_id}/turns/{turn_index}/confirm")
+async def confirm_turn(job_id: str, turn_index: int) -> dict:
+    """The reader checked a flagged turn and it is right as written."""
+    if not store.get(job_id):
+        raise HTTPException(404, "No such job.")
+    if not store.confirm_turn(job_id, turn_index):
+        raise HTTPException(400, "That turn no longer exists — the transcript may have changed.")
+    return store.get(job_id).public()
+
+
+@app.delete("/api/jobs/{job_id}/turns/{turn_index}")
+async def drop_turn(job_id: str, turn_index: int) -> dict:
+    """Remove a turn that was never actually said."""
+    if not store.get(job_id):
+        raise HTTPException(404, "No such job.")
+    if not store.drop_turn(job_id, turn_index):
+        raise HTTPException(400, "That turn no longer exists — the transcript may have changed.")
+    return store.get(job_id).public()
+
+
 @app.post("/api/jobs/{job_id}/summarize")
-async def summarize_job(job_id: str) -> dict:
+async def summarize_job(job_id: str) -> StreamingResponse:
     """Summarize a transcript that was produced without the summary step."""
     job = store.get(job_id)
     if not job:
         raise HTTPException(404, "No such job.")
     if job.status != "done" or not job.segments:
         raise HTTPException(400, "This job has no finished transcript yet.")
-    try:
-        job.summary = await asyncio.to_thread(summarize.summarize, job.segments, job.meta)
-    except summarize.SummaryUnavailable as exc:
-        raise HTTPException(400, str(exc)) from exc
-    job.meta.pop("summary_error", None)
-    store.persist(job)
-    return {"summary": job.summary}
+    if not summarize.is_available():
+        raise HTTPException(400, "No summary provider available. Start a local model "
+                                 "(Ollama or LM Studio), or add an API key to .env.")
+
+    # A local model works through a long meeting in steps and can take minutes,
+    # so progress is streamed as one JSON object per line rather than making
+    # the browser wait on a silent request.
+    events: queue.Queue = queue.Queue()
+
+    def work() -> None:
+        try:
+            result = summarize.summarize(
+                job.segments, job.meta,
+                on_progress=lambda done, total: events.put({"done": done, "total": total}),
+            )
+            job.summary = result
+            job.meta.pop("summary_error", None)
+            store.persist(job)
+            events.put({"summary": result})
+        except summarize.SummaryUnavailable as exc:
+            events.put({"error": str(exc)})
+        except Exception as exc:  # never leave the stream hanging
+            events.put({"error": f"Summarization failed: {exc}"})
+        events.put(None)
+
+    async def lines():
+        task = asyncio.create_task(asyncio.to_thread(work))
+        while True:
+            item = await asyncio.to_thread(events.get)
+            if item is None:
+                break
+            yield json.dumps(item, ensure_ascii=False) + "\n"
+        await task
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
+
+
+@app.post("/api/jobs/{job_id}/ask")
+async def ask_job(job_id: str, payload: dict) -> StreamingResponse:
+    """Answer a question about this meeting with the local model."""
+    job = store.get(job_id)
+    if not job:
+        raise HTTPException(404, "No such job.")
+    if not job.segments:
+        raise HTTPException(400, "This job has no transcript yet.")
+    question = str(payload.get("question") or "").strip()
+    if not question:
+        raise HTTPException(400, "Ask a question.")
+    if len(question) > 1000:
+        raise HTTPException(400, "That question is too long.")
+    if not llm.is_available():
+        raise HTTPException(400, "No local model found. Start Ollama or LM Studio, "
+                                 "or set LOCAL_LLM_URL in .env.")
+
+    turns = ask.retrieve(job.segments, question)
+
+    def lines():
+        # Sources first, so the reader sees what the answer is drawn from even
+        # while the model is still thinking.
+        yield json.dumps({"sources": ask.sources(turns)}, ensure_ascii=False) + "\n"
+        try:
+            for piece in ask.answer(job.segments, question, job.summary, turns):
+                yield json.dumps({"delta": piece}, ensure_ascii=False) + "\n"
+        except llm.LLMUnavailable as exc:
+            yield json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n"
+        except Exception as exc:
+            yield json.dumps({"error": f"The local model failed: {exc}"}, ensure_ascii=False) + "\n"
+        yield json.dumps({"end": True}) + "\n"
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
 
 
 @app.get("/api/jobs/{job_id}/audio")
@@ -352,6 +456,9 @@ def _render_reader(job) -> str:
 <html lang="{html.escape(str(job.meta.get('language') or 'en'))}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title}</title>
+<link rel="icon" href="/static/brand/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="/static/brand/icon-32.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/brand/icon-180.png">
 <style>
 :root {{ --bg:#fbfbfc; --fg:#1c1c1f; --dim:#6b6b76; --accent:#4f46e5; --rule:#e3e3e7; }}
 @media (prefers-color-scheme: dark) {{
@@ -362,6 +469,8 @@ body {{ margin:0; background:var(--bg); color:var(--fg);
   font:17px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",Georgia,serif;
   -webkit-font-smoothing:antialiased; }}
 .wrap {{ max-width:720px; margin:0 auto; padding:56px 24px 96px; }}
+.mark {{ width:30px; height:30px; display:block; margin-bottom:14px; }}
+@media print {{ .mark {{ display:none; }} }}
 h1 {{ font-size:28px; line-height:1.25; margin:0 0 6px; letter-spacing:-.02em; }}
 .meta {{ color:var(--dim); font-size:14px; margin-bottom:8px; }}
 .actions {{ margin:20px 0 40px; padding-bottom:28px; border-bottom:1px solid var(--rule); }}
@@ -391,6 +500,7 @@ section {{ display:flex; gap:18px; margin-bottom:26px; }}
 }}
 </style></head>
 <body><div class="wrap">
+<img class="mark" src="/static/brand/mark-128.png" width="30" height="30" alt="">
 <h1>{title}</h1>
 <div class="meta">{html.escape(" · ".join(meta_bits))}</div>
 <div class="actions">

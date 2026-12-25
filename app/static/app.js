@@ -8,8 +8,12 @@ const state = {
   active: null,       // full job with segments
   liveSegments: [],   // segments streamed while a job is still running
   tab: 'transcript',
+  chats: {},          // questions asked per recording, kept for this session
+  asking: false,
   source: null,       // EventSource for the active job
   model: 'turbo',
+  search: '',         // filters the recordings list, by filename or transcript text
+  uploading: false,   // true while a file is mid-upload — blocks a second, duplicate one
 };
 
 /* Upload settings persist per browser: most people transcribe the same
@@ -62,7 +66,7 @@ async function loadCaps() {
   wireOptional('diarize', state.caps.diarization,
     'Requires pyannote + HF_TOKEN — see the README');
   wireOptional('summary', state.caps.summarization,
-    'Set OPENROUTER_API_KEY or ANTHROPIC_API_KEY to enable');
+    'Needs a local model (Ollama, LM Studio) or an API key');
   if (state.caps.summarization && state.caps.summary_provider) {
     $('summary-hint').textContent = state.caps.summary_provider;
   }
@@ -101,50 +105,105 @@ function wireOptional(key, available, disabledHint) {
 
 function wireUpload() {
   const dz = $('dropzone'), input = $('file-input');
-  dz.onclick = () => input.click();
+  dz.onclick = () => { if (!state.uploading) input.click(); };
   input.onchange = () => { upload([...input.files]); input.value = ''; };
   ['dragenter', 'dragover'].forEach((ev) => dz.addEventListener(ev, (e) => {
-    e.preventDefault(); dz.classList.add('drag');
+    e.preventDefault();
+    if (!state.uploading) dz.classList.add('drag');
   }));
   ['dragleave', 'drop'].forEach((ev) => dz.addEventListener(ev, (e) => {
     e.preventDefault(); dz.classList.remove('drag');
   }));
-  dz.addEventListener('drop', (e) => upload([...(e.dataTransfer?.files || [])]));
+  dz.addEventListener('drop', (e) => {
+    if (state.uploading) return; // a drop mid-upload must not start a second one
+    upload([...(e.dataTransfer?.files || [])]);
+  });
+}
+
+/* XMLHttpRequest, not fetch: fetch has no upload-progress event, and without
+   visible feedback a slow copy of a large recording looks identical to a drop
+   that silently failed — which is exactly what invites a second, duplicate
+   upload of the same file. */
+function uploadOne(file, onProgress) {
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('model', state.model);
+  fd.append('language', $('opt-language').value.trim());
+  fd.append('diarize', $('opt-diarize').checked);
+  fd.append('summarize', $('opt-summary').checked);
+  fd.append('num_speakers', $('opt-speakers').value.trim());
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/jobs');
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* non-JSON error body */ }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+      else reject(new Error(data.detail || `Upload failed (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error('Upload failed — network error.'));
+    xhr.send(fd);
+  });
 }
 
 async function upload(files) {
-  for (const file of files) {
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('model', state.model);
-    fd.append('language', $('opt-language').value.trim());
-    fd.append('diarize', $('opt-diarize').checked);
-    fd.append('summarize', $('opt-summary').checked);
-    fd.append('num_speakers', $('opt-speakers').value.trim());
+  if (!files.length) return;
+  state.uploading = true;
+  $('dropzone').classList.add('busy');
+  $('upload-idle').hidden = true;
+  $('upload-progress').hidden = false;
+
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    $('upload-name').textContent = files.length > 1
+      ? `Uploading ${i + 1} of ${files.length}: ${file.name}` : `Uploading ${file.name}`;
+    $('upload-bar').style.width = '0%';
+    $('upload-pct').textContent = '0%';
     try {
-      const res = await fetch('/api/jobs', { method: 'POST', body: fd });
-      if (!res.ok) { alert((await res.json()).detail || 'Upload failed'); continue; }
-      const job = await res.json();
+      const job = await uploadOne(file, (frac) => {
+        const pct = Math.round(frac * 100);
+        $('upload-bar').style.width = `${pct}%`;
+        $('upload-pct').textContent = `${pct}%`;
+      });
       await refreshJobs();
       select(job.id);
     } catch (err) {
-      alert(`Upload failed: ${err.message}`);
+      alert(`${file.name}: ${err.message}`);
     }
   }
+
+  state.uploading = false;
+  $('dropzone').classList.remove('busy');
+  $('upload-idle').hidden = false;
+  $('upload-progress').hidden = true;
 }
 
 /* ---------------- job list ---------------- */
 
 async function refreshJobs() {
-  state.jobs = await (await fetch('/api/jobs')).json();
+  const url = state.search ? `/api/jobs?q=${encodeURIComponent(state.search)}` : '/api/jobs';
+  state.jobs = await (await fetch(url)).json();
   renderJobs();
 }
 
-function renderJobs() {
-  // Deleting a job mid-run would race the worker thread still writing to its
-  // file, so only offer it once nothing is actively touching that job.
-  const canDelete = (j) => !['running', 'queued', 'paused'].includes(j.status);
+function wireSearch() {
+  const input = $('job-search');
+  let debounce;
+  input.addEventListener('input', () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(() => {
+      state.search = input.value.trim();
+      refreshJobs();
+    }, 200);
+  });
+}
 
+const ICON_PAUSE = '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M3 1.5h4v13H3zM9 1.5h4v13H9z"/></svg>';
+const ICON_RESUME = '<svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M3 1.5v13l11-6.5z"/></svg>';
+
+function renderJobs() {
   $('job-list').innerHTML = state.jobs.map((j) => {
     const pct = Math.round((j.progress || 0) * 100);
     const running = j.status === 'running';
@@ -155,18 +214,40 @@ function renderJobs() {
       : j.status === 'canceled' ? 'Canceled'
       : j.status === 'error' ? 'Failed'
       : j.meta?.duration ? clock(j.meta.duration) : 'Queued';
+
+    // A quick action for every state, so a stray or duplicate upload can be
+    // stopped or cleared straight from the list — no need to open it first.
+    const actions = [];
+    if (j.status === 'running' || j.status === 'queued') {
+      actions.push(`<button class="job-action" data-action="pause" data-id="${j.id}"
+        title="Pause" aria-label="Pause">${ICON_PAUSE}</button>`);
+    } else if (j.status === 'paused') {
+      actions.push(`<button class="job-action" data-action="resume" data-id="${j.id}"
+        title="Resume" aria-label="Resume">${ICON_RESUME}</button>`);
+    } else if (j.status === 'error' || j.status === 'canceled') {
+      actions.push(`<button class="job-action" data-action="retry" data-id="${j.id}"
+        title="Retry" aria-label="Retry">&#8635;</button>`);
+    }
+    actions.push(`<button class="job-action job-delete" data-action="delete" data-id="${j.id}"
+      title="Delete recording" aria-label="Delete recording">&times;</button>`);
+
     return `<div class="job ${j.id === state.activeId ? 'active' : ''}" data-id="${j.id}">
-      ${canDelete(j) ? `<button class="job-delete" data-delete-id="${j.id}"
-        title="Delete recording" aria-label="Delete recording">&times;</button>` : ''}
+      <div class="job-actions">${actions.join('')}</div>
       <div class="job-name">${esc(j.filename)}</div>
       <div class="job-meta"><span class="dot ${j.status}"></span>${esc(line)}</div>
       ${running ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ''}
     </div>`;
-  }).join('') || '<p style="font-size:12.5px;color:var(--text-dim)">Nothing yet.</p>';
+  }).join('') || `<p style="font-size:12.5px;color:var(--text-dim)">${
+    state.search ? 'No matches.' : 'Nothing yet.'}</p>`;
 
   $('job-list').onclick = (e) => {
-    const delBtn = e.target.closest('.job-delete');
-    if (delBtn) { e.stopPropagation(); deleteJob(delBtn.dataset.deleteId); return; }
+    const btn = e.target.closest('.job-action');
+    if (btn) {
+      e.stopPropagation();
+      if (btn.dataset.action === 'delete') deleteJob(btn.dataset.id);
+      else quickJobAction(btn.dataset.id, btn.dataset.action);
+      return;
+    }
     const el = e.target.closest('.job');
     if (el) select(el.dataset.id);
   };
@@ -192,6 +273,28 @@ async function deleteJob(id) {
   await refreshJobs();
 }
 
+/* Pause/resume/retry triggered from the list rather than the detail pane —
+   same endpoints as control() below, but not tied to state.activeId, and
+   without stealing focus into that job's detail view. */
+async function quickJobAction(id, action) {
+  try {
+    const res = await fetch(`/api/jobs/${id}/${action}`, { method: 'POST' });
+    if (!res.ok) throw new Error((await res.json()).detail || 'Failed');
+  } catch (err) {
+    alert(err.message);
+    return;
+  }
+  if (state.activeId === id) {
+    state.active = await (await fetch(`/api/jobs/${id}`)).json();
+    if (action === 'resume' || action === 'retry') {
+      if (state.source) state.source.close();
+      listen(id);
+    }
+    renderDetail();
+  }
+  await refreshJobs();
+}
+
 /* ---------------- detail ---------------- */
 
 async function select(id) {
@@ -206,6 +309,11 @@ async function select(id) {
   const job = await (await fetch(`/api/jobs/${id}`)).json();
   state.active = job;
   $('player').src = `/api/jobs/${id}/audio`;
+  // loadedmetadata will set the real duration once the new file is probed;
+  // reset now so the old recording's numbers don't linger on screen.
+  $('player-scrub').value = 0;
+  $('player-elapsed').textContent = '0:00';
+  $('player-duration').textContent = '0:00';
   renderDetail();
 
   if (state.source) state.source.close();
@@ -316,6 +424,9 @@ function renderDetail() {
   if (!hasSummary && state.tab === 'summary' && !done) state.tab = 'transcript';
   $('tab-summary').onclick = () => { state.tab = 'summary'; renderTabs(); renderContent(); };
   $('tab-transcript').onclick = () => { state.tab = 'transcript'; renderTabs(); renderContent(); };
+  $('tab-ask').onclick = () => { state.tab = 'ask'; renderTabs(); renderContent(); };
+  $('tab-ask').style.display = (job.segments?.length && job.status !== 'running') ? '' : 'none';
+  if (state.tab === 'ask' && $('tab-ask').style.display === 'none') state.tab = 'transcript';
   renderTabs();
   renderContent();
 }
@@ -337,6 +448,7 @@ function renderSub() {
 function renderTabs() {
   $('tab-summary').setAttribute('aria-selected', String(state.tab === 'summary'));
   $('tab-transcript').setAttribute('aria-selected', String(state.tab === 'transcript'));
+  $('tab-ask').setAttribute('aria-selected', String(state.tab === 'ask'));
 }
 
 function renderContent() {
@@ -357,6 +469,8 @@ function renderContent() {
 
   if (state.tab === 'summary') {
     out.push(renderSummary(job));
+  } else if (state.tab === 'ask') {
+    out.push(renderAsk(job));
   } else {
     // Persisted segments and the live stream have to be MERGED, not chosen
     // between: once the first chunk lands, job.segments is non-empty, and
@@ -370,11 +484,26 @@ function renderContent() {
       out.push(`<div class="notice">Paused after ${job.next_chunk} of ${job.chunks.length}
         parts. The text below is what finished; Resume continues from there.</div>`);
     }
-    out.push(renderTranscript(segments, job.status));
+    // Editing races the worker thread still appending to job.segments, so it's
+    // only offered once the job has stopped changing under it.
+    const editable = ['done', 'error', 'canceled'].includes(job.status);
+    if (editable) out.push(renderReviewBar(job));
+    out.push(renderTranscript(segments, job.status, editable));
   }
   $('content').innerHTML = out.join('');
 
   $('content').onclick = (e) => {
+    const editBtn = e.target.closest('.turn-edit');
+    if (editBtn) { startEditTurn(editBtn.closest('.turn')); return; }
+    const saveBtn = e.target.closest('.turn-save');
+    if (saveBtn) { saveEditTurn(saveBtn.closest('.turn')); return; }
+    if (e.target.closest('.turn-cancel')) { renderContent(); return; }
+    const okBtn = e.target.closest('.turn-ok');
+    if (okBtn) { turnAction(okBtn.closest('.turn'), 'POST', '/confirm'); return; }
+    const dropBtn = e.target.closest('.turn-drop');
+    if (dropBtn) { turnAction(dropBtn.closest('.turn'), 'DELETE', ''); return; }
+    const nav = e.target.closest('.review-nav');
+    if (nav) { jumpFlag(Number(nav.dataset.dir)); return; }
     const stamp = e.target.closest('.stamp');
     if (!stamp) return;
     const player = $('player');
@@ -383,18 +512,138 @@ function renderContent() {
   };
   const btn = $('run-summary');
   if (btn) btn.onclick = runSummary;
+  const form = $('ask-form');
+  if (form) {
+    form.onsubmit = (e) => { e.preventDefault(); askQuestion(); };
+    if (!state.asking) $('ask-input').focus();
+  }
+}
+
+/* ---------------- ask ---------------- */
+
+// "[12:34]" or "[1:02:03]" in an answer becomes a button that seeks the audio,
+// so every claim the model makes can be checked against what was said.
+function linkTimes(text) {
+  return esc(text).replace(/\[(\d{1,2}(?::\d{2}){1,2})\]/g, (whole, stamp) => {
+    const secs = stamp.split(':').reduce((acc, part) => acc * 60 + Number(part), 0);
+    return `<button class="stamp cite" data-t="${secs}">${stamp}</button>`;
+  });
+}
+
+function renderAnswer(item) {
+  if (item.error) return `<div class="notice err">${esc(item.error)}</div>`;
+  const body = item.answer
+    ? linkTimes(item.answer).replace(/\n/g, '<br>')
+    : '<span class="spinner"></span> <span style="color:var(--text-dim)">Reading the transcript…</span>';
+  const src = item.sources?.length
+    ? `<details class="ask-sources"><summary>Based on ${item.sources.length} part${item.sources.length === 1 ? '' : 's'} of the meeting</summary>
+        ${item.sources.map((x) => `<div><button class="stamp" data-t="${x.start}">${esc(x.clock)}</button>
+          ${esc(x.text)}${x.text.length >= 220 ? '…' : ''}</div>`).join('')}</details>`
+    : '';
+  return `<div class="ask-a">${body}</div>${src}`;
+}
+
+function renderAsk(job) {
+  if (!state.caps?.ask) {
+    return `<div class="ask-setup">
+      <p><strong>Ask questions about this meeting</strong> — answered by a model
+      running on your own computer, so the transcript stays private.</p>
+      <p>No local model is running right now (${esc(state.caps?.local_model || 'none found')}).
+      To turn this on:</p>
+      <ol>
+        <li>Install <a href="https://ollama.com" target="_blank" rel="noopener">Ollama</a>
+            or LM Studio on this computer.</li>
+        <li>Load a model, for example: <code>ollama pull qwen2.5:3b</code></li>
+        <li>Reload this page.</li>
+      </ol>
+      <p style="color:var(--text-dim)">Already have a model on another computer? Set
+      <code>LOCAL_LLM_URL</code> in <code>.env</code> to its address.</p></div>`;
+  }
+  const chat = state.chats[job.id] || [];
+  const history = chat.map((item, i) => `<div class="ask-item">
+      <div class="ask-q">${esc(item.question)}</div>
+      <div id="ask-a-${i}">${renderAnswer(item)}</div></div>`).join('');
+  const hint = chat.length ? '' : `<p class="ask-hint">Ask anything about this recording —
+    who agreed to what, what was said about a topic, what is still open. Answers
+    come from <strong>${esc(state.caps.local_model)}</strong> and link to the moment they were said.</p>`;
+  return `<div class="ask">${hint}${history}
+    <form id="ask-form" class="ask-form">
+      <input id="ask-input" type="text" autocomplete="off" maxlength="1000"
+             placeholder="Ask about this meeting…" ${state.asking ? 'disabled' : ''}>
+      <button class="btn" type="submit" ${state.asking ? 'disabled' : ''}>Ask</button>
+    </form></div>`;
+}
+
+// Read a response that sends one JSON object per line as they become ready.
+async function readLines(res, onItem) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let nl;
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (line) onItem(JSON.parse(line));
+    }
+  }
+  if (buffer.trim()) onItem(JSON.parse(buffer));
+}
+
+async function askQuestion() {
+  const input = $('ask-input');
+  const question = input.value.trim();
+  if (!question || state.asking) return;
+  const jobId = state.activeId;
+  const chat = (state.chats[jobId] = state.chats[jobId] || []);
+  const item = { question, answer: '', sources: [], error: null };
+  chat.push(item);
+  state.asking = true;
+  renderContent();
+
+  // While the answer streams in, touch only its own element: re-rendering the
+  // whole tab on every word would make the page jump.
+  const paint = () => {
+    if (state.activeId !== jobId || state.tab !== 'ask') return;
+    const el = $(`ask-a-${chat.length - 1}`);
+    if (el) el.innerHTML = renderAnswer(item);
+  };
+  try {
+    const res = await fetch(`/api/jobs/${jobId}/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question }),
+    });
+    if (!res.ok) throw new Error((await res.json()).detail || 'Failed');
+    await readLines(res, (msg) => {
+      if (msg.sources) item.sources = msg.sources;
+      if (msg.delta) item.answer += msg.delta;
+      if (msg.error) item.error = msg.error;
+      paint();
+    });
+    if (!item.answer && !item.error) item.error = 'The model returned nothing.';
+  } catch (err) {
+    item.error = err.message;
+  }
+  state.asking = false;
+  if (state.activeId === jobId && state.tab === 'ask') renderContent();
 }
 
 function renderSummary(job) {
   if (!job.summary) {
     if (job.status !== 'done') return '<p style="color:var(--text-dim)">Not available yet.</p>';
     if (!state.caps?.summarization) {
-      return `<p style="color:var(--text-dim)">No summary. Set
-        <code>ANTHROPIC_API_KEY</code> in <code>.env</code> and restart to enable this.</p>`;
+      return `<p style="color:var(--text-dim)">No summary yet. Start a local model
+        (Ollama or LM Studio) and reload, or add an API key to <code>.env</code>.
+        The Ask tab has setup steps.</p>`;
     }
     return `<p style="color:var(--text-dim);margin-bottom:14px">
       No summary was generated for this recording.</p>
-      <button class="btn" id="run-summary">Summarize with Claude</button>`;
+      <button class="btn" id="run-summary">Summarize</button>
+      <span style="color:var(--text-dim);font-size:13px;margin-left:8px">${esc(state.caps.summary_provider || '')}</span>`;
   }
   const s = job.summary;
   const parts = [];
@@ -418,7 +667,7 @@ function renderSummary(job) {
   return parts.join('');
 }
 
-function renderTranscript(segments, status) {
+function renderTranscript(segments, status, editable) {
   if (!segments?.length) {
     return status === 'running'
       ? '<p style="color:var(--text-dim)">Listening… text will appear as it is decoded.</p>'
@@ -427,6 +676,9 @@ function renderTranscript(segments, status) {
   // Merge Whisper's prosody-sized fragments into readable paragraphs. Cut on a
   // speaker change, or on a pause once the turn is long enough to stand alone —
   // without that second rule an undiarized recording becomes one giant block.
+  // Mirrors formats.group_by_turns on the server — same constants, same
+  // iteration order — so a turn's index here matches the index the PATCH
+  // /api/jobs/{id}/turns/{index} endpoint groups from.
   const MAX_TURN = 35, PAUSE = 1.2;
   const turns = [];
   const speakers = [];
@@ -440,19 +692,39 @@ function renderTranscript(segments, status) {
     if (sameSpeaker && !shouldBreak) {
       last.text += ' ' + seg.text;
       last.end = seg.end;
+      last.segs.push(seg);
     } else {
-      turns.push({ speaker: who, start: seg.start, end: seg.end, text: seg.text });
+      turns.push({ speaker: who, start: seg.start, end: seg.end, text: seg.text, segs: [seg] });
     }
   }
+  // Stashed so the edit handlers can read a turn's raw (unescaped) text by
+  // index without round-tripping it through an HTML attribute.
+  state.turns = turns;
+
   const html = turns.map((t, i) => {
     const cls = t.speaker ? `sp${speakers.indexOf(t.speaker) % 6}` : '';
     const who = t.speaker ? `<div class="who ${cls}">${esc(t.speaker)}</div>` : '';
     // Mark the newest turn while a job streams, so it is obvious that text is
     // still arriving rather than the view having stalled.
     const live = status === 'running' && i === turns.length - 1 ? ' is-live' : '';
-    return `<div class="turn${live}" data-start="${t.start}" data-end="${t.end}">
+    const flags = t.segs.filter((g) => g.flag);
+    const artifact = flags.some((g) => g.flag.level === 'artifact');
+    const flagCls = flags.length ? (artifact ? ' has-flag is-artifact' : ' has-flag') : '';
+    let actions = '';
+    if (editable) {
+      if (flags.length) {
+        actions += `<button class="turn-ok" title="This is right — clear the flag" aria-label="Mark as correct">&#10003;</button>`;
+      }
+      if (artifact) {
+        actions += `<button class="turn-drop" title="Remove — this was never said" aria-label="Remove this line">&#10005;</button>`;
+      }
+      actions += `<button class="turn-edit" title="Edit this text" aria-label="Edit this text">&#9998;</button>`;
+    }
+    const text = t.segs.map(renderSegment).join(' ');
+    return `<div class="turn${live}${flagCls}" data-turn="${i}" data-start="${t.start}" data-end="${t.end}">
       <button class="stamp" data-t="${t.start}">${clock(t.start)}</button>
-      <div class="body">${who}<div>${esc(t.text)}</div></div>
+      <div class="body">${who}<div class="turn-text">${text}</div></div>
+      <div class="turn-actions">${actions}</div>
     </div>`;
   }).join('');
 
@@ -460,6 +732,106 @@ function renderTranscript(segments, status) {
     ? '<p class="live-note"><span class="live-dot"></span>Transcribing…</p>'
     : '';
   return `<div class="transcript">${html}${tail}</div>`;
+}
+
+// One segment's text, with the words Whisper doubted marked individually and
+// the whole line wrapped when it carries a verdict.
+function renderSegment(seg) {
+  const text = seg.text || '';
+  if (!seg.flag) return esc(text);
+  let html = '', at = 0;
+  for (const [a, b] of [...(seg.flag.words || [])].sort((x, y) => x[0] - y[0])) {
+    if (a < at) continue;
+    html += esc(text.slice(at, a)) + `<mark class="doubt">${esc(text.slice(a, b))}</mark>`;
+    at = b;
+  }
+  html += esc(text.slice(at));
+  return `<span class="flagged ${seg.flag.level}" title="${esc(seg.flag.why)}">${html}</span>`;
+}
+
+// The review bar: how many lines need a look, and buttons to walk them.
+function renderReviewBar(job) {
+  const bits = [];
+  if (job.audio) {
+    const pct = Math.round(job.audio.confidence * 100);
+    bits.push(`<span class="grade ${job.audio.label}" title="Median word confidence ${pct}%">
+      ${job.audio.label} audio</span>`);
+  }
+  if (job.flagged) {
+    bits.push(`<span class="review-count">${job.flagged} line${job.flagged === 1 ? '' : 's'} to check</span>
+      <button class="btn review-nav" data-dir="-1" aria-label="Previous flagged line">&uarr;</button>
+      <button class="btn review-nav" data-dir="1" aria-label="Next flagged line">&darr;</button>`);
+  } else if (job.audio) {
+    bits.push('<span class="review-count">nothing flagged</span>');
+  }
+  return bits.length ? `<div class="review-bar">${bits.join('')}</div>` : '';
+}
+
+function jumpFlag(dir) {
+  const flagged = [...document.querySelectorAll('.turn.has-flag')];
+  if (!flagged.length) return;
+  const cur = flagged.findIndex((el) => el.classList.contains('flag-focus'));
+  const next = cur < 0 ? (dir > 0 ? 0 : flagged.length - 1)
+    : (cur + dir + flagged.length) % flagged.length;
+  flagged.forEach((el) => el.classList.remove('flag-focus'));
+  flagged[next].classList.add('flag-focus');
+  flagged[next].scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
+
+async function turnAction(turnEl, method, suffix) {
+  const idx = Number(turnEl.dataset.turn);
+  try {
+    const res = await fetch(`/api/jobs/${state.activeId}/turns/${idx}${suffix}`, { method });
+    if (!res.ok) throw new Error((await res.json()).detail || 'Failed');
+    state.active = await res.json();
+  } catch (err) {
+    alert(err.message);
+  }
+  renderContent();
+}
+
+function startEditTurn(turnEl) {
+  const turn = state.turns[Number(turnEl.dataset.turn)];
+  const body = turnEl.querySelector('.body');
+  turnEl.querySelector('.turn-actions')?.remove();
+
+  const editor = document.createElement('textarea');
+  editor.className = 'turn-editor';
+  editor.value = turn.text;
+  body.querySelector('.turn-text').replaceWith(editor);
+  editor.focus();
+  editor.setSelectionRange(editor.value.length, editor.value.length);
+
+  const actions = document.createElement('div');
+  actions.className = 'turn-edit-actions';
+  actions.innerHTML = `<button class="btn turn-save">Save</button>
+                        <button class="btn turn-cancel">Cancel</button>`;
+  body.appendChild(actions);
+}
+
+async function saveEditTurn(turnEl) {
+  const idx = Number(turnEl.dataset.turn);
+  const editor = turnEl.querySelector('.turn-editor');
+  const text = editor.value.trim();
+  if (!text) { alert('Text cannot be empty.'); return; }
+
+  const saveBtn = turnEl.querySelector('.turn-save');
+  const cancelBtn = turnEl.querySelector('.turn-cancel');
+  saveBtn.disabled = true; cancelBtn.disabled = true; saveBtn.textContent = 'Saving…';
+  try {
+    const res = await fetch(`/api/jobs/${state.activeId}/turns/${idx}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    if (!res.ok) throw new Error((await res.json()).detail || 'Save failed');
+    state.active = await res.json();
+    const li = state.jobs.findIndex((j) => j.id === state.activeId);
+    if (li >= 0) state.jobs[li] = { ...state.jobs[li], ...state.active };
+  } catch (err) {
+    alert(err.message);
+  }
+  renderContent();
 }
 
 async function control(action, busyLabel) {
@@ -502,15 +874,28 @@ async function runSummary() {
   btn.disabled = true;
   btn.textContent = 'Summarizing…';
   try {
-    const res = await fetch(`/api/jobs/${state.activeId}/summarize`, { method: 'POST' });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Failed');
-    state.active.summary = data.summary;
-    delete state.active.meta.summary_error;
-    renderContent();
+    const jobId = state.activeId;
+    const res = await fetch(`/api/jobs/${jobId}/summarize`, { method: 'POST' });
+    if (!res.ok) throw new Error((await res.json()).detail || 'Failed');
+    let summary = null, failure = null;
+    await readLines(res, (msg) => {
+      if (msg.total) {
+        const live = $('run-summary');
+        if (live) live.textContent = `Summarizing… part ${Math.min(msg.done + 1, msg.total)} of ${msg.total}`;
+      }
+      if (msg.summary) summary = msg.summary;
+      if (msg.error) failure = msg.error;
+    });
+    if (failure) throw new Error(failure);
+    if (!summary) throw new Error('No summary came back.');
+    if (state.activeId === jobId) {
+      state.active.summary = summary;
+      delete state.active.meta.summary_error;
+      renderContent();
+    }
   } catch (err) {
-    btn.disabled = false;
-    btn.textContent = 'Summarize with Claude';
+    const live = $('run-summary');
+    if (live) { live.disabled = false; live.textContent = 'Summarize'; }
     alert(err.message);
   }
 }
@@ -557,10 +942,53 @@ function wireTheme() {
   });
 }
 
+// ---------- player ----------
+// The <audio> element carries no `controls` — this drives a themed bar
+// instead, driven purely by the element's own events so it stays in sync
+// no matter what triggers playback (this button, a stamp click, a keyboard
+// shortcut the browser handles natively).
+function wirePlayer() {
+  const audio = $('player');
+  const toggle = $('player-toggle');
+  const scrub = $('player-scrub');
+  const elapsed = $('player-elapsed');
+  const duration = $('player-duration');
+  let scrubbing = false;
+
+  // Which icon shows and the button's fill both key off .is-playing (CSS) —
+  // there's no JS icon-hidden toggling, since setting .hidden on an inline
+  // <svg> doesn't reliably reflect onto the element the way it does on a
+  // plain HTMLElement.
+  toggle.onclick = () => { audio.paused ? audio.play().catch(() => {}) : audio.pause(); };
+  audio.addEventListener('play', () => {
+    toggle.classList.add('is-playing'); toggle.setAttribute('aria-label', 'Pause');
+  });
+  audio.addEventListener('pause', () => {
+    toggle.classList.remove('is-playing'); toggle.setAttribute('aria-label', 'Play');
+  });
+  audio.addEventListener('ended', () => toggle.classList.remove('is-playing'));
+  audio.addEventListener('loadedmetadata', () => {
+    scrub.max = audio.duration || 0;
+    duration.textContent = clock(audio.duration);
+  });
+  audio.addEventListener('timeupdate', () => {
+    if (scrubbing) return;
+    scrub.value = audio.currentTime;
+    elapsed.textContent = clock(audio.currentTime);
+  });
+  // 'input' fires continuously while dragging (update the label optimistically);
+  // 'change' fires once on release, which is when the seek should actually land —
+  // committing on every 'input' tick would fight the audio's own timeupdate.
+  scrub.addEventListener('input', () => { scrubbing = true; elapsed.textContent = clock(scrub.value); });
+  scrub.addEventListener('change', () => { audio.currentTime = parseFloat(scrub.value); scrubbing = false; });
+}
+
 (async function init() {
   wireTheme();
+  wirePlayer();
   await loadCaps();
   wireUpload();
+  wireSearch();
   await refreshJobs();
   // Land on something useful: reattach to whatever is still running, otherwise
   // open the most recent recording so a finished transcript is right there.

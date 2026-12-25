@@ -93,12 +93,29 @@ a { color: var(--accent); }
   background: var(--surface-2);
 }
 .dropzone:hover, .dropzone.drag { border-color: var(--accent); background: var(--accent-soft); }
+/* pointer-events:none means a drop mid-upload doesn't even reach this element's
+   listeners — the browser hit-tests through to whatever's underneath instead
+   of firing our drop handler, so a second upload can't start here at all. */
+.dropzone.busy { cursor: default; pointer-events: none; border-color: var(--accent); }
+#upload-progress #upload-name {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#upload-progress #upload-pct {
+  font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums;
+}
 .dropzone strong { display: block; font-size: 14px; }
 .dropzone span { font-size: 12px; color: var(--text-dim); }
 
 .opts { margin: 0 14px 16px; display: grid; gap: 14px; }
 .opt-label { font-size: 11.5px; font-weight: 600; text-transform: uppercase;
   letter-spacing: .05em; color: var(--text-dim); margin-bottom: 6px; display: block; }
+
+.job-search {
+  width: 100%; box-sizing: border-box; padding: 7px 10px; margin-bottom: 10px;
+  border-radius: 9px; border: 1px solid var(--border); background: var(--surface-2);
+  color: var(--text); font-size: 13px;
+}
+.job-search::placeholder { color: var(--text-dim); }
 
 /* segmented pill tabs */
 .segmented {
@@ -151,15 +168,21 @@ a { color: var(--accent); }
 .job:hover { background: var(--surface-2); }
 .job.active { background: var(--accent-soft); border-color: var(--accent); }
 .job-name { font-size: 13.5px; font-weight: 500; overflow: hidden;
-  text-overflow: ellipsis; white-space: nowrap; padding-right: 20px; }
-.job-delete {
-  display: none; position: absolute; top: 8px; right: 8px; width: 20px; height: 20px;
-  align-items: center; justify-content: center; border-radius: 6px; border: none;
-  background: transparent; color: var(--text-dim); cursor: pointer; font-size: 15px;
-  line-height: 1; padding: 0;
+  text-overflow: ellipsis; white-space: nowrap; padding-right: 44px; }
+/* Room for up to two icons (a pause/resume/retry plus delete), reserved
+   uniformly even on rows with only one so text doesn't reflow between them. */
+.job-actions {
+  display: none; position: absolute; top: 6px; right: 6px; gap: 2px;
 }
-.job:hover .job-delete { display: flex; }
-.job-delete:hover { background: var(--surface-2); color: var(--err); }
+.job:hover .job-actions { display: flex; }
+.job-action {
+  width: 20px; height: 20px; display: flex; align-items: center; justify-content: center;
+  border-radius: 6px; border: none; background: transparent; color: var(--text-dim);
+  cursor: pointer; font-size: 13px; line-height: 1; padding: 0;
+}
+.job-action svg { fill: currentColor; }
+.job-action:hover { background: var(--surface); color: var(--accent); }
+.job-action.job-delete:hover { color: var(--err); }
 .job-meta { font-size: 11.5px; color: var(--text-dim); display: flex;
   align-items: center; gap: 6px; margin-top: 2px; }
 .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--text-dim); }
@@ -184,7 +207,47 @@ a { color: var(--accent); }
 }
 .topbar h2 { margin: 0 0 3px; font-size: 18px; letter-spacing: -.01em; }
 .topbar .sub { font-size: 12.5px; color: var(--text-dim); margin-bottom: 12px; }
-.player { width: 100%; height: 34px; margin-bottom: 12px; }
+/* The <audio> element carries no `controls` attribute, so it renders nothing
+   itself — this bar is the only player UI, themed to match the app instead
+   of dropping in the OS's native media widget. */
+.player-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.player-toggle {
+  flex: none; width: 30px; height: 30px; border-radius: 50%; padding: 0;
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+  display: flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.player-toggle:hover { border-color: var(--accent); color: var(--accent); }
+/* A 13px triangle vs. two 13px bars barely reads as a state change — fill the
+   whole button while playing so it's unmistakable at a glance. */
+.player-toggle.is-playing { background: var(--accent); border-color: var(--accent); color: #fff; }
+.player-toggle.is-playing:hover { background: var(--accent); color: #fff; }
+.player-toggle svg { fill: currentColor; }
+/* Which icon shows is driven entirely by this class, not the `hidden`
+   attribute — SVGElement doesn't reliably reflect .hidden the way
+   HTMLElement does, so setting it from JS silently no-ops in places. */
+.player-toggle .icon-pause { display: none; }
+.player-toggle.is-playing .icon-play { display: none; }
+.player-toggle.is-playing .icon-pause { display: block; }
+.player-toggle .icon-play { margin-left: 1px; } /* a triangle's visual weight sits left of its box */
+.player-time {
+  flex: none; width: 38px; font-size: 12px; color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+.player-time-total { text-align: right; }
+.player-scrub {
+  flex: 1; -webkit-appearance: none; appearance: none; height: 4px; border-radius: 999px;
+  background: var(--border); outline: none; cursor: pointer; margin: 0;
+}
+.player-scrub::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 13px; height: 13px; border-radius: 50%;
+  background: var(--accent); cursor: pointer; transition: transform .1s;
+}
+.player-scrub::-webkit-slider-thumb:hover { transform: scale(1.15); }
+.player-scrub::-moz-range-thumb {
+  width: 13px; height: 13px; border: 0; border-radius: 50%;
+  background: var(--accent); cursor: pointer;
+}
+.player-scrub::-moz-range-progress { background: var(--accent); height: 4px; border-radius: 999px; }
 .tabs { display: flex; gap: 4px; }
 .tabs button {
   border: 0; background: transparent; padding: 8px 14px; cursor: pointer;
@@ -200,7 +263,10 @@ a { color: var(--accent); }
   cursor: pointer;
 }
 .exports a:hover, .btn:hover { border-color: var(--accent); color: var(--accent); }
-.btn-danger:hover { border-color: var(--err); color: var(--err); }
+/* A destructive action should read as one at rest, not only once you're
+   already hovering it — a quiet tint here beats a surprise on click. */
+.btn-danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, var(--border)); }
+.btn-danger:hover { border-color: var(--err); background: color-mix(in srgb, var(--err) 10%, var(--surface-2)); }
 
 .content { padding: 22px 24px 60px; max-width: 900px; }
 .notice { padding: 10px 12px; border-radius: 10px; font-size: 13px; margin-bottom: 16px;
@@ -209,16 +275,55 @@ a { color: var(--accent); }
 .notice.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
 
 /* transcript */
-.turn { display: flex; gap: 12px; margin-bottom: 16px; }
+.turn { display: flex; gap: 12px; margin-bottom: 16px; position: relative; }
 .turn .stamp {
   flex: none; font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-dim);
   background: none; border: 0; cursor: pointer; padding: 2px 0; width: 54px; text-align: right;
 }
 .turn .stamp:hover { color: var(--accent); }
-.turn .body { flex: 1; min-width: 0; }
+.turn .body { flex: 1; min-width: 0; padding-right: 26px; }
 .turn .who { font-size: 12.5px; font-weight: 600; margin-bottom: 2px; }
 .turn.playing .body { background: var(--accent-soft); border-radius: 8px;
   margin: -4px -8px; padding: 4px 8px; }
+
+.turn .body { padding-right: 70px; }
+.turn-actions { position: absolute; top: 8px; right: 8px; display: flex; gap: 2px; }
+.turn-edit, .turn-ok, .turn-drop {
+  display: none; width: 22px; height: 22px;
+  align-items: center; justify-content: center; border-radius: 6px; border: none;
+  background: transparent; color: var(--text-dim); cursor: pointer; font-size: 13px; padding: 0;
+}
+.turn:hover .turn-edit, .turn:hover .turn-ok, .turn:hover .turn-drop,
+.turn.flag-focus .turn-actions button { display: flex; }
+.turn-edit:hover { background: var(--surface); color: var(--accent); }
+.turn-ok:hover { background: var(--surface); color: var(--ok); }
+.turn-drop:hover { background: var(--surface); color: var(--err); }
+
+/* Lines worth a second look. A quiet underline rather than a loud fill: on a
+   hard recording there are many, and the page still has to be readable. */
+.flagged { text-decoration: underline dotted var(--warn); text-underline-offset: 3px; cursor: help; }
+.flagged.artifact { text-decoration: line-through var(--err); color: var(--text-dim); }
+mark.doubt { background: color-mix(in srgb, var(--warn) 24%, transparent); color: inherit;
+  border-radius: 3px; padding: 0 2px; }
+.turn.has-flag { box-shadow: inset 2px 0 0 var(--warn); }
+.turn.is-artifact { box-shadow: inset 2px 0 0 var(--err); }
+.turn.flag-focus { background: var(--surface-2); }
+
+.review-bar { display: flex; align-items: center; gap: 8px; margin: 0 0 14px;
+  font-size: 13px; color: var(--text-dim); position: sticky; top: 0; z-index: 2;
+  background: var(--bg); padding: 6px 0; }
+.review-count { margin-right: 2px; }
+.review-nav { padding: 2px 9px; }
+.grade { font-size: 12px; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); }
+.grade.clear { color: var(--ok); }
+.grade.mixed { color: var(--warn); }
+.grade.difficult { color: var(--err); }
+.turn-editor {
+  width: 100%; min-height: 64px; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--accent); background: var(--surface); color: var(--text);
+  font: inherit; line-height: inherit; resize: vertical;
+}
+.turn-edit-actions { display: flex; gap: 6px; margin-top: 8px; }
 .sp0 { color: #6366f1 } .sp1 { color: #0891b2 } .sp2 { color: #c2410c }
 .sp3 { color: #7c3aed } .sp4 { color: #15803d } .sp5 { color: #be185d }
 
@@ -312,3 +417,34 @@ button:focus-visible, a:focus-visible, input:focus-visible, .job:focus-visible {
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 2.5s; } }
 .controls { display: flex; gap: 8px; margin-top: 10px; }
+
+/* Brand lockup: mark beside the wordmark, aligned on the optical centre. */
+.brand { display: flex; align-items: center; gap: 11px; }
+.brand-mark { flex: none; width: 34px; height: 34px; }
+.brand-text { min-width: 0; }
+
+/* ---------- ask ---------- */
+.ask { max-width: 78ch; }
+.ask-hint { color: var(--text-dim); margin: 0 0 18px; }
+.ask-item { margin-bottom: 22px; }
+.ask-q { font-weight: 600; margin-bottom: 6px; }
+.ask-a { line-height: 1.6; }
+.stamp.cite { display: inline; padding: 0 5px; margin: 0 1px; font-size: 12px;
+  border-radius: 5px; background: var(--accent-soft); color: var(--accent); }
+.ask-sources { margin-top: 8px; font-size: 13px; color: var(--text-dim); }
+.ask-sources summary { cursor: pointer; }
+.ask-sources > div { margin-top: 6px; display: flex; gap: 8px; }
+.ask-form { display: flex; gap: 8px; position: sticky; bottom: 0;
+  background: var(--bg); padding: 12px 0; }
+.ask-form input { flex: 1; padding: 9px 12px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--surface); }
+.ask-setup { max-width: 60ch; line-height: 1.6; }
+.ask-setup code { background: var(--surface-2); padding: 1px 6px; border-radius: 5px; }
+/* Timestamps outside a transcript line need their own button reset. */
+.ask .stamp { border: none; background: transparent; color: var(--text-dim);
+  font: inherit; font-size: 12.5px; font-variant-numeric: tabular-nums;
+  cursor: pointer; padding: 0; flex: none; width: 44px; text-align: right;
+  align-self: flex-start; line-height: 1.55; }
+.ask .stamp:hover { color: var(--accent); }
+.ask .stamp.cite { width: auto; padding: 0 6px; background: var(--accent-soft);
+  color: var(--accent); line-height: inherit; }

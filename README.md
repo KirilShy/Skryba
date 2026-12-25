@@ -47,8 +47,10 @@ Measured on an M2 (16 GB), transcribing a 35-minute meeting:
   `faster-whisper` on Windows/Linux
 - **Private** — audio is transcribed locally; nothing is uploaded
 - **Speaker labels** — optional diarization via [pyannote](https://github.com/pyannote/pyannote-audio)
-- **AI summaries** — optional decisions and action items via the Claude API
-  (the only step that sends data anywhere, and only when you ask)
+- **Doubtful lines marked** — misheard words and invented lines are pointed out
+- **Summaries and questions** — answered by a language model on your own
+  machine. A cloud model can write the summary instead; that is the only step
+  that sends a transcript out, and only if you add a key and ask for it
 - **Live progress** — text streams into the browser as it decodes
 - **Exports** — Markdown, plain text, SRT, VTT, JSON
 - **Crash-safe** — every transcript is written to disk as it is produced
@@ -118,9 +120,74 @@ uv pip install --python .venv/bin/python -e . --extra diarize
 Opens <http://127.0.0.1:8420>. Drag a recording onto the sidebar. Text appears
 live as it decodes; clicking any timestamp seeks the audio player.
 
+Prefer not to open a terminal every time? Double-click **`Start Skryba.command`**
+(macOS) or **`Start Skryba.vbs`** (Windows) instead. Either one pulls the latest
+`dev`, starts the server if it isn't already running, and opens the browser —
+safe to click as often as you like, since it detects an already-running
+instance and just reconnects rather than starting a second one. The server
+keeps running after the launcher window closes.
+
 The first run downloads Whisper weights from Hugging Face (~1.6 GB for
 `turbo`) into `~/.cache/huggingface` (`%USERPROFILE%\.cache\huggingface` on
 Windows). Later runs are offline.
+
+## Lines worth a second look
+
+Skryba marks the parts of a transcript you should double-check, and gives the
+recording an overall grade (clear / mixed / difficult).
+
+- **Doubtful lines** get a dotted underline, with the specific words Whisper
+  was unsure of highlighted. A misheard name or term usually shows up here.
+- **Invented lines** are struck through. Whisper recites subtitle credits such
+  as "Dziękuje za oglądanie" or "KONIEC" over silence, and loops on repeats.
+
+Use the arrows in the bar above the transcript to step through them. On each
+flagged line, ✓ confirms it is right, ✕ removes an invented line, and ✎ edits.
+
+Two details behind the design: Whisper's `avg_logprob` is shared by every line
+in a 30-second window, so it cannot rank lines, and an invented line scores as
+confident as a real one. The flags therefore use per-word probability, plus
+separate detectors for invented text. On a hard recording only the worst 12%
+of lines are flagged, so the page stays readable.
+
+Transcripts made before this feature still get the invented-line checks;
+doubtful-word marks need a fresh transcription.
+
+## Summaries and questions, with a model on your own machine
+
+Skryba can summarize a meeting and answer questions about it using a language
+model running locally, so the transcript never leaves the computer and there
+is no API bill. Skryba does not download a model itself. It looks for a model
+server already running and uses what is loaded there:
+
+| Server | Default address | Detected automatically |
+| --- | --- | --- |
+| [Ollama](https://ollama.com) | `http://127.0.0.1:11434` | yes |
+| LM Studio | `http://127.0.0.1:1234` | yes |
+| llama.cpp server | `http://127.0.0.1:8080` | yes |
+| Jan | `http://127.0.0.1:1337` | yes |
+
+With Ollama, for example:
+
+```bash
+ollama pull qwen2.5:3b
+```
+
+Reload Skryba and the **AI summary** toggle and the **Ask** tab switch on.
+
+- **Summary** reads a long meeting a piece at a time, takes notes on each, then
+  combines the notes. A small model with a small context window still covers
+  the whole recording, and the button shows which part it is on.
+- **Ask** finds the parts of the transcript that mention your question's words,
+  and the model answers from those alone. Each fact links to the moment it was
+  said; click a time to hear it.
+
+To use a model on another computer on your network, set `LOCAL_LLM_URL` in
+`.env` to its address (for Ollama, start it there with `OLLAMA_HOST=0.0.0.0`).
+That does send the transcript to that computer.
+
+A 3B model is enough for summaries and simple questions. Expect it to miss
+detail on a messy recording; a 7B or larger model is noticeably better.
 
 ## Optional features
 
@@ -196,16 +263,30 @@ app/
   transcribe_mlx.py   MLX Whisper wrapper (Apple Silicon GPU)
   transcribe_fw.py    faster-whisper wrapper (CUDA / CPU)
   diarize.py       pyannote wrapper + speaker/segment alignment
-  summarize.py     Claude structured-output summary
+  quality.py       finds doubtful and invented lines
+  ask.py           picks the excerpts that answer a question
+  llm.py           talks to a model server on this machine
+  summarize.py     summaries, with a local or a cloud model
   formats.py       Markdown / TXT / SRT / VTT rendering
   audio.py         ffmpeg + ffprobe helpers
   static/          the single-page UI
+tests/             transcript logic, no model needed
 data/
   uploads/         your recordings (git-ignored)
   jobs/            one JSON per job (git-ignored)
 ```
 
 Jobs run one at a time — there is a single GPU, so queuing beats thrashing.
+
+## Tests
+
+```bash
+python -m unittest
+```
+
+They cover the logic around the model: timestamps, turns, flagged lines and the
+search behind Ask. They need no model, no GPU and no installed packages. How well
+Whisper hears a recording is not tested automatically.
 
 ## Design notes
 
@@ -227,3 +308,18 @@ A few decisions that are not obvious from the code:
 ## Licence
 
 MIT
+
+## Brand assets
+
+`tools/make_brand.py` regenerates every icon from `Skryba Logo _ Soundwave.png`.
+The master art ships on an off-white ground with no alpha, so the script cuts
+the ground to transparency and un-premultiplies the anti-aliased rim against the
+sampled background colour — otherwise the mark renders as a white card in dark
+mode and its edges look washed out.
+
+Favicons at 16 and 32 px use a simplified soundwave rather than the full
+lockup, which turns to mush at that size.
+
+```bash
+.venv/bin/python tools/make_brand.py
+```
