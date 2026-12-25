@@ -47,8 +47,10 @@ Measured on an M2 (16 GB), transcribing a 35-minute meeting:
   `faster-whisper` on Windows/Linux
 - **Private** — audio is transcribed locally; nothing is uploaded
 - **Speaker labels** — optional diarization via [pyannote](https://github.com/pyannote/pyannote-audio)
-- **AI summaries** — optional decisions and action items via the Claude API
-  (the only step that sends data anywhere, and only when you ask)
+- **Doubtful lines marked** — misheard words and invented lines are pointed out
+- **Summaries and questions** — answered by a language model on your own
+  machine. A cloud model can write the summary instead; that is the only step
+  that sends a transcript out, and only if you add a key and ask for it
 - **Live progress** — text streams into the browser as it decodes
 - **Exports** — Markdown, plain text, SRT, VTT, JSON
 - **Crash-safe** — every transcript is written to disk as it is produced
@@ -261,16 +263,30 @@ app/
   transcribe_mlx.py   MLX Whisper wrapper (Apple Silicon GPU)
   transcribe_fw.py    faster-whisper wrapper (CUDA / CPU)
   diarize.py       pyannote wrapper + speaker/segment alignment
-  summarize.py     Claude structured-output summary
+  quality.py       finds doubtful and invented lines
+  ask.py           picks the excerpts that answer a question
+  llm.py           talks to a model server on this machine
+  summarize.py     summaries, with a local or a cloud model
   formats.py       Markdown / TXT / SRT / VTT rendering
   audio.py         ffmpeg + ffprobe helpers
   static/          the single-page UI
+tests/             transcript logic, no model needed
 data/
   uploads/         your recordings (git-ignored)
   jobs/            one JSON per job (git-ignored)
 ```
 
 Jobs run one at a time — there is a single GPU, so queuing beats thrashing.
+
+## Tests
+
+```bash
+python -m unittest
+```
+
+They cover the logic around the model: timestamps, turns, flagged lines and the
+search behind Ask. They need no model, no GPU and no installed packages. How well
+Whisper hears a recording is not tested automatically.
 
 ## Design notes
 
